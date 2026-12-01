@@ -297,28 +297,34 @@ export function validateDigest(digest) {
   for (let i = 0; i < digest.stories.length; i++) {
     const s = digest.stories[i];
     if (!s || typeof s !== "object") return { ok: false, error: `stories[${i}] must be an object` };
-    for (const key of ["id", "title", "summary", "source_url"]) {
+    for (const key of ["id", "title", "summary", "source_url", "category", "published_at"]) {
       if (typeof s[key] !== "string" || !s[key].trim()) return { ok: false, error: `stories[${i}].${key} is required` };
     }
+    if (!Number.isFinite(Date.parse(s.published_at))) return { ok: false, error: `stories[${i}].published_at must be a valid date` };
     if (ids.has(s.id)) return { ok: false, error: `stories[${i}].id must be unique` };
     ids.add(s.id);
     try {
       const parsed = new URL(s.source_url);
       if (parsed.protocol !== "https:") return { ok: false, error: `stories[${i}].source_url must use HTTPS` };
     } catch { return { ok: false, error: `stories[${i}].source_url is invalid` }; }
-    const imageFields = ["image_url", "image_credit", "image_alt"];
-    const imageFieldPresent = imageFields.map(key => typeof s[key] === "string" && s[key].trim().length > 0);
-    if (imageFieldPresent.some(Boolean) && !imageFieldPresent.every(Boolean)) {
-      return { ok: false, error: `stories[${i}] must include image_url, image_credit, and image_alt together, or omit all three` };
+    const imageFields = ["image_url", "image_credit", "image_alt", "image_license", "image_license_url"];
+    for (const key of imageFields) {
+      if (typeof s[key] !== "string" || !s[key].trim()) {
+        return { ok: false, error: `stories[${i}].${key} is required; all five image-rights fields must be present` };
+      }
     }
-    if (imageFieldPresent.every(Boolean)) {
-      if (s.image_url.length > 2048) return { ok: false, error: `stories[${i}].image_url is invalid` };
-      try {
-        const imageUrl = new URL(s.image_url);
-        if (imageUrl.protocol !== "https:" || !imageUrl.hostname || imageUrl.username || imageUrl.password) return { ok: false, error: `stories[${i}].image_url must be a public HTTPS URL` };
-      } catch { return { ok: false, error: `stories[${i}].image_url is invalid` }; }
-      if (s.image_credit.length > 160) return { ok: false, error: `stories[${i}].image_credit is invalid` };
-    }
+    if (s.image_url.length > 2048) return { ok: false, error: `stories[${i}].image_url is invalid` };
+    try {
+      const imageUrl = new URL(s.image_url);
+      if (imageUrl.protocol !== "https:" || !imageUrl.hostname || imageUrl.username || imageUrl.password) return { ok: false, error: `stories[${i}].image_url must be a public HTTPS URL` };
+    } catch { return { ok: false, error: `stories[${i}].image_url is invalid` }; }
+    try {
+      const licenseUrl = new URL(s.image_license_url);
+      if (licenseUrl.protocol !== "https:" || !licenseUrl.hostname || licenseUrl.username || licenseUrl.password) return { ok: false, error: `stories[${i}].image_license_url must be a public HTTPS URL` };
+    } catch { return { ok: false, error: `stories[${i}].image_license_url is invalid` }; }
+    if (s.image_credit.length > 160) return { ok: false, error: `stories[${i}].image_credit is invalid` };
+    if (s.image_alt.length > 300) return { ok: false, error: `stories[${i}].image_alt is invalid` };
+    if (s.image_license.length > 160) return { ok: false, error: `stories[${i}].image_license is invalid` };
     for (const key of ["proxy1_url", "proxy2_url"]) {
       if (s[key] !== undefined && s[key] !== null && s[key] !== "") {
         if (typeof s[key] !== "string" || s[key].length > 2048) return { ok: false, error: `stories[${i}].${key} is invalid` };

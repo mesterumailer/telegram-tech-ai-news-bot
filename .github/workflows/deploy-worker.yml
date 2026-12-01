@@ -1,4 +1,4 @@
-name: Test Worker
+name: Worker CI and manual Production deploy
 
 on:
   push:
@@ -6,22 +6,37 @@ on:
       - main
     paths:
       - "src/**"
+      - "tests/**"
+      - "migrations/**"
+      - "wrangler.toml"
+      - "package.json"
+      - ".github/workflows/deploy-worker.yml"
+  pull_request:
+    paths:
+      - "src/**"
+      - "tests/**"
       - "migrations/**"
       - "wrangler.toml"
       - "package.json"
       - ".github/workflows/deploy-worker.yml"
   workflow_dispatch:
+    inputs:
+      deploy_production:
+        description: "Deploy the tested Worker to Cloudflare Production"
+        required: true
+        default: false
+        type: boolean
 
 permissions:
   contents: read
 
 concurrency:
-  group: worker-tests-main
+  group: worker-main
   cancel-in-progress: true
 
 jobs:
   test:
-    name: Run worker tests
+    name: Run Worker tests
     runs-on: ubuntu-latest
     timeout-minutes: 10
     steps:
@@ -35,3 +50,34 @@ jobs:
         run: npm install --no-audit --no-fund
       - name: Run tests
         run: npm test
+      - name: Check Worker syntax
+        run: node --check src/index.js
+
+  deploy:
+    name: Deploy Worker to Cloudflare Production
+    if: github.event_name == 'workflow_dispatch' && inputs.deploy_production == true
+    needs: test
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    environment: production
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+      - name: Set up Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+      - name: Install dependencies
+        run: npm install --no-audit --no-fund
+      - name: Check Cloudflare deployment credentials
+        env:
+          CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+          CLOUDFLARE_ACCOUNT_ID: ${{ vars.CLOUDFLARE_ACCOUNT_ID }}
+        run: |
+          test -n "$CLOUDFLARE_API_TOKEN" || { echo "Missing GitHub Environment secret CLOUDFLARE_API_TOKEN"; exit 1; }
+          test -n "$CLOUDFLARE_ACCOUNT_ID" || { echo "Missing GitHub Environment variable CLOUDFLARE_ACCOUNT_ID"; exit 1; }
+      - name: Deploy Worker
+        run: npm run deploy
+        env:
+          CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+          CLOUDFLARE_ACCOUNT_ID: ${{ vars.CLOUDFLARE_ACCOUNT_ID }}

@@ -19,7 +19,13 @@ const stories = [1, 2, 3, 4, 5].map(n => ({
   title: `خبر آزمایشی ${n}`,
   summary: `خلاصه خبر ${n}`,
   source_url: `https://example.com/story-${n}`,
-  category: 'هوش مصنوعی'
+  category: 'هوش مصنوعی',
+  published_at: '2026-10-30T10:00:00Z',
+  image_url: `https://cdn.example.com/story-${n}.jpg`,
+  image_credit: 'Example Publisher',
+  image_alt: `تصویر خبر آزمایشی ${n}`,
+  image_license: 'CC BY 4.0',
+  image_license_url: 'https://creativecommons.org/licenses/by/4.0/'
 }));
 const valid = { batch_id: '2026-10-30-daily', stories };
 
@@ -241,6 +247,7 @@ function createSchedulerDb() {
 test('accepts a five-story digest and the ten-story maximum', () => {
   assert.deepEqual(validateDigest(valid), { ok: true });
   const tenStories = Array.from({ length: 10 }, (_, index) => ({
+    ...stories[0],
     id: `story-${index + 1}`,
     title: `خبر آزمایشی ${index + 1}`,
     summary: `خلاصه خبر ${index + 1}`,
@@ -267,8 +274,8 @@ test('rejects non-HTTPS source URLs', () => assert.equal(validateDigest({ ...val
 test('rejects a story missing its source URL', () => assert.equal(validateDigest({ ...valid, stories: [{ ...stories[0], source_url: '' }, ...stories.slice(1)] }).ok, false));
 test('rejects oversized story text', () => assert.equal(validateDigest({ ...valid, stories: [{ ...stories[0], summary: 'x'.repeat(2501) }, ...stories.slice(1)] }).ok, false));
 
-test('accepts an optional direct HTTPS image URL', () => {
-  const withImage = { ...valid, stories: stories.map((story, index) => index === 0 ? { ...story, image_url: 'https://cdn.example.com/news.jpg', image_credit: 'Example Company', image_alt: 'تصویر نمونه محصول' } : story) };
+test('accepts complete direct HTTPS image and license metadata', () => {
+  const withImage = { ...valid, stories: stories.map((story, index) => index === 0 ? { ...story, image_url: 'https://cdn.example.com/news.jpg', image_credit: 'Example Company', image_alt: 'تصویر نمونه محصول', image_license: 'CC BY 4.0', image_license_url: 'https://creativecommons.org/licenses/by/4.0/' } : story) };
   assert.deepEqual(validateDigest(withImage), { ok: true });
 });
 
@@ -281,6 +288,32 @@ test('rejects malformed image metadata', () => {
   const withImage = { ...valid, stories: stories.map((story, index) => index === 0 ? { ...story, image_credit: 'x'.repeat(161) } : story) };
   assert.equal(validateDigest(withImage).ok, false);
 });
+test('rejects any story missing one of the five required image-rights fields', () => {
+  for (const key of ['image_url', 'image_credit', 'image_alt', 'image_license', 'image_license_url']) {
+    const broken = { ...valid, stories: stories.map((story, index) => {
+      if (index !== 0) return story;
+      const copy = { ...story };
+      delete copy[key];
+      return copy;
+    }) };
+    assert.equal(validateDigest(broken).ok, false, `missing ${key} must be rejected`);
+  }
+});
+
+test('rejects a non-HTTPS image license document URL', () => {
+  const broken = { ...valid, stories: stories.map((story, index) => index === 0
+    ? { ...story, image_license_url: 'http://creativecommons.org/licenses/by/4.0/' }
+    : story) };
+  assert.equal(validateDigest(broken).ok, false);
+});
+
+test('requires category and valid publication timestamp for every story', () => {
+  const missingCategory = { ...valid, stories: stories.map((story, index) => index === 0 ? { ...story, category: '' } : story) };
+  const invalidDate = { ...valid, stories: stories.map((story, index) => index === 0 ? { ...story, published_at: 'not-a-date' } : story) };
+  assert.equal(validateDigest(missingCategory).ok, false);
+  assert.equal(validateDigest(invalidDate).ok, false);
+});
+
 
 
 test('removes source-channel proxy post links from the news caption and applies RTL marks', () => {
@@ -626,7 +659,9 @@ test('does not auto-attach an unverified article og:image when digest image meta
     return new Response(JSON.stringify({ ok: true }), { status: 200 });
   };
   try {
-    await sendStoryToChat({ TELEGRAM_BOT_TOKEN: 'test-token' }, '@test-channel', stories[0]);
+    const storyWithoutImage = { ...stories[0] };
+    for (const key of ['image_url', 'image_credit', 'image_alt', 'image_license', 'image_license_url']) delete storyWithoutImage[key];
+    await sendStoryToChat({ TELEGRAM_BOT_TOKEN: 'test-token' }, '@test-channel', storyWithoutImage);
     assert.equal(calls.length, 1);
     assert.match(calls[0].url, /\/sendMessage$/);
   } finally {
@@ -728,7 +763,9 @@ test('rapid latest-news button clicks are throttled for the same private chat', 
       ...story,
       image_url: `https://cdn.example.com/story-${index + 1}.jpg`,
       image_credit: 'Example Company',
-      image_alt: `تصویر خبر ${index + 1}`
+      image_alt: `تصویر خبر ${index + 1}`,
+      image_license: 'CC BY 4.0',
+      image_license_url: 'https://creativecommons.org/licenses/by/4.0/'
     }))
   };
   const DB = createLatestViewDb();
