@@ -593,7 +593,9 @@ test('sends text-only stories when no complete verified image trio is provided',
     return new Response(JSON.stringify({ ok: true }), { status: 200 });
   };
   try {
-    await sendStoryToChat({ TELEGRAM_BOT_TOKEN: 'test-token' }, '@test-channel', stories[0]);
+    const storyWithoutImage = { ...stories[0] };
+    for (const key of ['image_url', 'image_credit', 'image_alt', 'image_license', 'image_license_url']) delete storyWithoutImage[key];
+    await sendStoryToChat({ TELEGRAM_BOT_TOKEN: 'test-token' }, '@test-channel', storyWithoutImage);
     assert.deepEqual(calls.map(x => x.method), ['sendMessage']);
     assert.match(calls[0].payload.text, /<a href="https:\/\/t\.me\/Tech4UsNews">@Tech4UsNews<\/a>/);
   } finally {
@@ -972,12 +974,12 @@ test('scheduled Cron queues a digest and publishes only one pending story per ru
 
   try {
     await runCron();
-    assert.equal(telegramCalls.filter(method => method === 'sendMessage').length, 1);
+    assert.equal(telegramCalls.filter(method => method === 'sendPhoto').length, 1);
     assert.equal([...DB.queue.values()].filter(row => row.review_status === 'published').length, 1);
     assert.equal([...DB.queue.values()].filter(row => row.review_status === 'pending').length, 4);
 
     await runCron();
-    assert.equal(telegramCalls.filter(method => method === 'sendMessage').length, 2);
+    assert.equal(telegramCalls.filter(method => method === 'sendPhoto').length, 2);
     assert.equal([...DB.queue.values()].filter(row => row.review_status === 'published').length, 2);
     assert.equal([...DB.queue.values()].filter(row => row.review_status === 'pending').length, 3);
   } finally {
@@ -1160,7 +1162,7 @@ test('manual RSS refresh endpoint stores feed candidates without publishing or m
     <rss><channel><item>
       <title>Verified RSS test item</title>
       <link>https://example.com/rss-test-item</link>
-      <pubDate>Sun, 15 Nov 2026 12:00:00 GMT</pubDate>
+      <pubDate>${new Date(Date.now() - 60 * 60 * 1000).toUTCString()}</pubDate>
       <description>Test summary</description>
     </item></channel></rss>`;
   globalThis.fetch = async url => {
