@@ -1,14 +1,14 @@
 # ربات اخبار فناوری و هوش مصنوعی تلگرام — فاز اول
 
-این پروژه از دو زمان‌بندی مستقل استفاده می‌کند: تولید روزانهٔ بستهٔ ۵ تا ۱۰ خبری و به‌روزرسانی فایل GitHub، و Cron کلودفلر که هر ۸ ساعت صف D1 را بررسی می‌کند و در هر اجرا حداکثر یک خبر منتشرنشده را ارسال می‌کند. مسیر جایگزین برای ارسال دستی JSON نیز از طریق endpoint امن Worker فراهم است.
+این پروژه دو مسیر مستقل برای ورود خبر و یک صف پایدار دارد: بستهٔ خبری می‌تواند از GitHub خوانده شود یا مستقیماً به Worker تحویل داده شود؛ در هر دو حالت ابتدا در Cloudflare D1 ذخیره می‌شود. Cron هر ۸ ساعت صف D1 را بررسی می‌کند و در هر اجرا حداکثر یک خبر منتشرنشده را ارسال می‌کند. بنابراین قطع موقت دسترسی هوش مصنوعی به GitHub، خبرهای قبلاً ثبت‌شده در D1 را متوقف نمی‌کند.
 
 ## طرح مورد توافق
 
 - زمان‌بندی روزانهٔ ChatGPT: آماده‌سازی بین ۵ تا ۱۰ خبر تازهٔ فارسی (هدف ۵ خبر، حداکثر ۱۰ خبر) و ثبت بسته در `content/ready-digest.json` شاخهٔ `main`؛ این زمان‌بندی باید در بخش Automations فعال باشد.
 - GitHub: نگهداری فایل `content/ready-digest.json` با قالب مشخص.
-- Cloudflare Worker: بررسی فایل GitHub و صف پایدار D1 هر ۸ ساعت؛ در هر اجرا فقط یک خبر منتشرنشده را ارسال می‌کند. اگر صف خالی باشد، هیچ پیامی نمی‌فرستد.
+- Cloudflare Worker: در هر Cron فایل GitHub را به‌صورت best-effort بررسی می‌کند، اما انتشار فقط از صف پایدار D1 انجام می‌شود. اگر GitHub در دسترس نباشد، صف D1 همچنان پردازش می‌شود. هر اجرا حداکثر یک خبر منتشرنشده را ارسال می‌کند.
 - Cloudflare D1: ثبت شناسه خبرها و وضعیت ارسال برای جلوگیری از تکرار در اجرای مجدد؛ صف فعال حداکثر ۱۰ خبرِ واجد شرایط در انتظار نگه می‌دارد و با ورود خبرهای جدید، قدیمی‌ترین موارد اضافی با وضعیت داخلیِ خارج‌شده از صف علامت‌گذاری می‌شوند. شناسه‌ها در event log ثبت می‌شوند تا خبرهای کنارگذاشته‌شده با خواندن دوبارهٔ همان فایل GitHub به صف بازنگردند. خبرهای در حال ارسال یا نیازمند بررسی دستی دست‌نخورده می‌مانند.
-- مسیر جایگزین: `POST /admin/submit` با `Authorization: Bearer <ADMIN_SECRET>` برای ارسال JSON آماده‌شده.
+- مسیر جایگزین مستقل از GitHub: `POST /admin/submit` با `Authorization: Bearer <ADMIN_SECRET>` بسته را فقط در D1 صف‌بندی می‌کند و هرگز مستقیماً خبر نمی‌فرستد. اسکریپت `scripts/submit-digest.ps1` برای ارسال امن فایل JSON از ویندوز فراهم است. `GET /admin/queue-status` وضعیت صف را نشان می‌دهد.
 - مسیر آزمایش واقعی تلگرام: `POST /admin/test-message`؛ فقط با `TELEGRAM_TEST_ENABLED=true` و `ADMIN_SECRET` فعال می‌شود و یک پیام ثابت و مشخصاً آزمایشی می‌فرستد. این مسیر مستقل از `PUBLISH_ENABLED` است و Digest خبری را تغییر نمی‌دهد.
 - انتشار خودکار با `PUBLISH_ENABLED=true` فعال می‌شود. این کلید، توقف اضطراری سراسری است.
 
@@ -58,7 +58,7 @@
 
 ## قالب خروجی ChatGPT
 
-فایل `content/ready-digest.json` باید شبیه `examples/ready-digest.json` باشد. برای هر خبر `id` پایدار و یکتا، عنوان فارسی، خلاصه، لینک HTTPS منبع و در صورت امکان دسته و زمان انتشار لازم است. هر batch یک `batch_id` دارد. فیلدهای تصویری اختیاری‌اند: `image_url` در صورت وجود باید لینک مستقیم، عمومی و HTTPS به فایل تصویر باشد (نه لینک صفحه مقاله)، `image_credit` اعتبار دقیق عکاس/شرکت/ناشر و `image_alt` شرح کوتاه تصویر است. اگر هر سه فیلد تصویری وجود نداشته باشند، Worker به‌صورت عمدی هیچ تصویر دلخواهی از صفحه مقاله استخراج نمی‌کند و خبر را متنی می‌فرستد؛ رویداد `image_not_found` با علت ثبت می‌شود. این کار مانع ارسال تصویر با انتساب یا مجوز نامشخص می‌شود.
+فایل `content/ready-digest.json` یا بدنهٔ `POST /admin/submit` باید شامل ۵ تا ۱۰ خبر باشد. هر خبر باید `id` پایدار و یکتا، عنوان فارسی، خلاصه، لینک HTTPS منبع، دسته و `published_at` معتبر داشته باشد. هر batch یک `batch_id` و `generated_at` به UTC دارد. پنج فیلد تصویری `image_url`، `image_credit`، `image_alt`، `image_license` و `image_license_url` برای تمام خبرها الزامی‌اند. `image_url` باید لینک مستقیم، عمومی و HTTPS به فایل تصویر باشد؛ URL صفحه مقاله قابل قبول نیست. `image_license_url` نیز باید HTTPS و به سند/صفحهٔ واقعی مجوز مربوط باشد. Worker وجود و ساختار فیلدها را اعتبارسنجی می‌کند؛ بررسی MIME، اندازه و مبنای حقوقی تصویر باید پیش از ثبت Digest انجام شود.
 
 
 ## انتشار خبر همراه تصویر
@@ -72,15 +72,15 @@
 
 ## مسیر جایگزین دستی
 
-در صورت ناممکن بودن نوشتن مستقیم از ChatGPT به GitHub، متن تولیدشده را در قالب JSON آماده کنید و به endpoint زیر POST کنید:
+اگر ChatGPT/GitHub در یک روز در دسترس نبود، فایل JSON را همچنان تولید کنید و آن را مستقیماً به Worker تحویل دهید؛ این مسیر به GitHub وابسته نیست و بسته را در D1 ذخیره می‌کند. در ویندوز از اسکریپت زیر استفاده کنید:
 
 `POST https://<worker-domain>/admin/submit`
 
-Header: `Authorization: Bearer <ADMIN_SECRET>`
-Header: `Content-Type: application/json`
-Body: محتوای JSON مطابق قالب بالا.
+```powershell
+.\\scripts\\submit-digest.ps1 -DigestPath .\\ready-digest.json
+```
 
-این endpoint برای کنترل دستی است؛ کلید را در چت عمومی یا مخزن قرار ندهید. در مرحله بعد می‌توانیم یک فرمان امن در ربات مدیریتی تلگرام بسازیم تا نیازی به ابزار HTTP دستی نباشد.
+اسکریپت کلید `ADMIN_SECRET` را به‌صورت ورودی مخفی می‌پرسد و آن را در فایل یا مخزن ذخیره نمی‌کند. پاسخ موفق یعنی بسته در D1 ثبت شده؛ نه اینکه همان لحظه به کانال ارسال شده باشد. `GET /admin/queue-status` با همان هدر، تعداد خبرهای pending/publishing/published/rejected و چند خبر آخر را گزارش می‌کند. کلید را در چت عمومی یا مخزن قرار ندهید.
 
 ## نکات ایمنی و محدودیت‌ها
 
@@ -111,14 +111,14 @@ Public commands (all users):
 
 Admin commands (manager only):
 - `/start` or `/menu`: open the admin menu.
-- `/latest`: load the current GitHub digest and display each story with review buttons.
+- `/latest`: prefer the persistent D1 queue; use GitHub only as a best-effort refresh/fallback. Already queued stories remain visible during GitHub outages.
 - `/settings`: choose manual approval or automatic publishing.
 
 Publication behavior:
 - The persisted D1 setting `publication_mode` defaults to `manual`.
 - The scheduled Worker always imports the current digest into the persistent `story_review_queue`, independently of the admin UI's manual/API mode.
 - When `PUBLISH_ENABLED=true`, each scheduled execution atomically claims and publishes at most one pending story. Later eight-hour executions continue with the next pending story.
-- The admin UI's `publication_mode` setting applies to the manual `/admin/submit` route; it does not pause the eight-hour scheduled publisher.
+- `POST /admin/submit` always writes to the persistent D1 queue only, regardless of `publication_mode`; it never publishes an entire digest immediately. Cron remains the only automatic publisher and sends at most one story per eight-hour run.
 - `PUBLISH_ENABLED=false` is a hard safety stop: no story can be sent to the public channel, including a manually approved story.
 - Only administrative commands and callback actions are restricted by `TELEGRAM_ADMIN_USER_ID`; public users cannot approve/reject stories or change publication settings. Webhook requests are verified with `TELEGRAM_WEBHOOK_SECRET`.
 

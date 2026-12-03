@@ -114,21 +114,82 @@ export default {
         return json({ ok: false, error: safeError(error) }, 500);
       }
     }
+    if (request.method === "GET" && url.pathname === "/admin/queue-status") {
+      if (!authorized(request, env)) return json({ error: "unauthorized" }, 401);
+      try {
+        const grouped = await env.DB.prepare(
+          "SELECT review_status, COUNT(*) AS count FROM story_review_queue GROUP BY review_status"
+        ).all();
+        const counts = { pending: 0, publishing: 0, published: 0, rejected: 0 };
+        for (const row of grouped.results || []) {
+          if (Object.hasOwn(counts, row.review_status)) counts[row.review_status] = Number(row.count) || 0;
+        }
+        const latest = await getLatestQueuedStories(env, 5);
+        const events = await env.DB.prepare(
+          "SELECT event, created_at FROM event_logs ORDER BY id DESC LIMIT 10"
+        ).all();
+        return json({
+          ok: true,
+          storage: "cloudflare_d1",
+          github_required_for_queued_stories: false,
+          queue: counts,
+          latest_stories: latest.map(item => ({
+            id: item.story.id,
+            title: item.story.title,
+            published_at: item.story.published_at || null,
+            batch_id: item.batch_id,
+            review_status: item.review_status,
+            origin: item.origin
+          })),
+          recent_events: (events.results || []).map(item => ({ event: item.event, created_at: item.created_at }))
+        });
+      } catch (error) {
+        return json({ ok: false, error: safeError(error) }, 503);
+      }
+    }
     if (request.method === "POST" && url.pathname === "/admin/submit") {
       if (!authorized(request, env)) return json({ error: "unauthorized" }, 401);
+      const declaredLength = Number(request.headers.get("content-length") || 0);
+      if (declaredLength > 1024 * 1024) return json({ error: "digest body exceeds 1 MiB" }, 413);
+      let rawBody;
+      try { rawBody = await request.text(); } catch { return json({ error: "could not read request body" }, 400); }
+      if (new TextEncoder().encode(rawBody).byteLength > 1024 * 1024) return json({ error: "digest body exceeds 1 MiB" }, 413);
       let digest;
-      try { digest = await request.json(); } catch { return json({ error: "body must be valid JSON" }, 400); }
+      try { digest = JSON.parse(rawBody); } catch { return json({ error: "body must be valid JSON" }, 400); }
       const validation = validateDigest(digest);
       if (!validation.ok) return json({ error: validation.error }, 400);
-      const mode = await getSetting(env, "publication_mode", "manual");
-      if (mode !== "auto") {
-        const queuedCount = await queueDigestForReview(digest, env, "manual_api");
-        await discardExcessPendingStories(env);
-        if (queuedCount > 0 && env.TELEGRAM_ADMIN_USER_ID) await notifyPendingDigest(env, digest);
-        return json({ ok: true, status: "queued_for_admin_review", batch_id: digest.batch_id });
+
+      // Alternate ingestion path when the AI/GitHub connection is unavailable.
+      // It only persists the digest in D1; it never sends stories to Telegram.
+      const queuedCount = await queueDigestForReview(digest, env, "direct_api");
+      const pruning = await discardExcessPendingStories(env);
+      await logEvent(env, "digest_received_direct_api", JSON.stringify({
+        batch_id: digest.batch_id,
+        stories_received: digest.stories.length,
+        queued_or_updated: queuedCount,
+        pruned_pending: pruning.discarded
+      }));
+
+      let notificationSent = false;
+      if (queuedCount > 0 && env.TELEGRAM_ADMIN_USER_ID) {
+        try {
+          await notifyPendingDigest(env, digest);
+          notificationSent = true;
+        } catch (error) {
+          await logEvent(env, "direct_digest_admin_notification_failed", safeError(error));
+        }
       }
-      const result = await processDigest(digest, env, "manual");
-      return json(result, result.ok ? 200 : 502);
+      return json({
+        ok: true,
+        status: "queued_for_scheduled_publish",
+        batch_id: digest.batch_id,
+        stories_received: digest.stories.length,
+        queued_or_updated: queuedCount,
+        pruned_old_pending: pruning.discarded,
+        admin_notification_sent: notificationSent,
+        telegram_channel_sent: false,
+        github_required: false
+      });
     }
     if (request.method === "POST" && url.pathname === "/admin/register-webhook") {
       if (!authorized(request, env)) return json({ error: "unauthorized" }, 401);
@@ -354,56 +415,6 @@ async function fetchGitHubDigest(env) {
   const decoded = atob(file.content.replace(/\s/g, ""));
   const bytes = Uint8Array.from(decoded, c => c.charCodeAt(0));
   return JSON.parse(new TextDecoder().decode(bytes));
-}
-
-async function processDigest(digest, env, origin) {
-  const validation = validateDigest(digest);
-  if (!validation.ok) return { ok: false, error: validation.error };
-  const proxyLinks = env.PUBLISH_ENABLED === "true"
-    ? await getCurrentProxyLinks(env, true)
-    : [];
-  const outcomes = [];
-  for (const story of digest.stories) {
-    if (env.PUBLISH_ENABLED !== "true") {
-      const prior = await env.DB.prepare("SELECT status FROM published_stories WHERE story_id = ?").bind(story.id).first();
-      if (prior?.status === "sent") {
-        outcomes.push({ id: story.id, status: "duplicate_skipped" });
-      } else if (prior && prior.status !== "dry_run") {
-        outcomes.push({ id: story.id, status: "manual_review_required" });
-      } else {
-        await upsertStory(env, story, "dry_run", origin);
-        outcomes.push({ id: story.id, status: "dry_run" });
-      }
-      continue;
-    }
-
-    // Atomic claim: new stories and dry-run records may proceed. A pending/failed/sent
-    // record is held for manual review to avoid duplicate sends after ambiguous failures.
-    const claim = await env.DB.prepare(`INSERT INTO published_stories
-      (story_id, source_url, title, status, origin, last_error, updated_at)
-      VALUES (?, ?, ?, 'pending', ?, NULL, CURRENT_TIMESTAMP)
-      ON CONFLICT(story_id) DO UPDATE SET status='pending', origin=excluded.origin,
-      last_error=NULL, updated_at=CURRENT_TIMESTAMP
-      WHERE published_stories.status='dry_run'`)
-      .bind(story.id, story.source_url, story.title, origin).run();
-    if ((claim.meta?.changes ?? 0) !== 1) {
-      const prior = await env.DB.prepare("SELECT status FROM published_stories WHERE story_id = ?").bind(story.id).first();
-      outcomes.push({ id: story.id, status: prior?.status === "sent" ? "duplicate_skipped" : "manual_review_required" });
-      continue;
-    }
-
-    try {
-      await sendTelegram(env, story, proxyLinks);
-      await upsertStory(env, story, "sent", origin);
-      outcomes.push({ id: story.id, status: "sent" });
-    } catch (error) {
-      await upsertStory(env, story, "failed", origin, safeError(error));
-      outcomes.push({ id: story.id, status: "failed", error: safeError(error) });
-    }
-  }
-  const ok = outcomes.every(x => ["sent", "dry_run", "duplicate_skipped"].includes(x.status));
-  await logEvent(env, ok ? "digest_processed" : "digest_partial_failure", JSON.stringify({ batch_id: digest.batch_id, origin, outcomes }));
-  return { ok, batch_id: digest.batch_id, outcomes };
 }
 
 function codePointLength(value) { return Array.from(String(value)).length; }
@@ -1030,51 +1041,125 @@ async function showLatestNewsGuarded(env, chatId, adminView, updateId, callbackI
 }
 
 async function showLatestNews(env, chatId, adminView = true) {
-  const digest = await fetchGitHubDigest(env);
-  if (!digest) return sendBotMessage(env, chatId, "هنوز فایل اخبار آماده‌ای در GitHub وجود ندارد.");
-  const validation = validateDigest(digest);
-  if (!validation.ok) return sendBotMessage(env, chatId, `بسته خبری معتبر نیست: ${validation.error}`);
-  const proxyLinks = await getCurrentProxyLinks(env, true);
-  if (adminView) {
-    await queueDigestForReview(digest, env, "admin_preview");
-    await discardExcessPendingStories(env);
+  let digest = null;
+  try {
+    digest = await fetchGitHubDigest(env);
+  } catch (error) {
+    await logEvent(env, "latest_github_fetch_failed_using_d1", safeError(error));
   }
-  const intro = adminView
-    ? `🗞 آخرین بسته خبری\\nشناسه: ${escapeHtml(digest.batch_id)}\\nتعداد خبر: ${digest.stories.length}\\n\\nهر خبر را جداگانه بررسی و تأیید یا رد کن.`
-    : `🗞 آخرین خبرهای آماده\\nتعداد خبر: ${digest.stories.length}`;
-  await sendBotMessage(env, chatId, intro, undefined, "HTML");
-  for (const story of digest.stories) {
-    let keyboard;
-    let statusLabel = "";
-    if (adminView) {
-      const status = await env.DB.prepare("SELECT review_status, origin FROM story_review_queue WHERE story_id = ?").bind(story.id).first();
-      statusLabel = status?.origin === "queue_limit_prune"
-        ? "خبر قدیمی‌تر؛ از صف انتشار خارج شده"
-        : status?.review_status === "approved" ? "تأیید شده" : status?.review_status === "rejected" ? "رد شده" : "در انتظار بررسی";
-      keyboard = buildStoryKeyboard(story, proxyLinks, true, status?.review_status || "pending");
-    } else {
-      keyboard = buildStoryKeyboard(story, proxyLinks, false);
+
+  if (digest) {
+    const validation = validateDigest(digest);
+    if (!validation.ok) {
+      await logEvent(env, "latest_github_digest_invalid_using_d1", validation.error);
+      digest = null;
     }
+  }
+
+  if (adminView && digest) {
+    try {
+      await queueDigestForReview(digest, env, "admin_preview");
+      await discardExcessPendingStories(env);
+    } catch (error) {
+      await logEvent(env, "latest_github_queue_failed_using_d1", safeError(error));
+    }
+  }
+
+  let queueItems = [];
+  try {
+    queueItems = await getLatestQueuedStories(env, MAX_PENDING_QUEUE_STORIES);
+  } catch (error) {
+    await logEvent(env, "latest_d1_queue_read_failed", safeError(error));
+  }
+
+  const items = queueItems.length
+    ? queueItems
+    : (digest ? digest.stories.map(story => ({
+        story, batch_id: digest.batch_id, review_status: "pending", origin: "github_fallback"
+      })) : []);
+
+  if (!items.length) {
+    return sendBotMessage(
+      env,
+      chatId,
+      "فعلاً خبر آماده‌ای در صف پایدار D1 وجود ندارد و فایل GitHub هم در دسترس نیست. پس از ثبت بسته جدید، خبرها اینجا نمایش داده می‌شوند."
+    );
+  }
+
+  const proxyLinks = await getCurrentProxyLinks(env, true);
+  const batchIds = [...new Set(items.map(item => item.batch_id).filter(Boolean))];
+  const intro = adminView
+    ? `🗞 آخرین خبرهای صف پایدار\\nتعداد خبر: ${items.length}\\nبسته‌ها: ${batchIds.map(escapeHtml).join("، ")}\\n\\nهر خبر در انتظار را می‌توانی جداگانه بررسی کنی.`
+    : `🗞 آخرین خبرهای آماده\\nتعداد خبر: ${items.length}`;
+  await sendBotMessage(env, chatId, intro, undefined, "HTML");
+
+  for (const item of items) {
+    const story = item.story;
+    const reviewStatus = item.review_status || "pending";
+    const statusLabel = !adminView
+      ? ""
+      : reviewStatus === "published" ? "منتشر شده"
+      : reviewStatus === "publishing" ? "در حال انتشار"
+      : reviewStatus === "rejected" ? "رد شده"
+      : "در انتظار انتشار";
+    const keyboard = buildStoryKeyboard(story, proxyLinks, adminView, reviewStatus);
     await sendStoryToChat(env, chatId, story, keyboard, statusLabel);
   }
 }
 
 async function queueDigestForReview(digest, env, origin) {
+  const statements = digest.stories.map(story => env.DB.prepare(`INSERT INTO story_review_queue (story_id, batch_id, story_json, review_status, origin, updated_at)
+    VALUES (?, ?, ?, 'pending', ?, CURRENT_TIMESTAMP)
+    ON CONFLICT(story_id) DO UPDATE SET
+      batch_id=excluded.batch_id,
+      story_json=excluded.story_json,
+      origin=excluded.origin,
+      updated_at=CURRENT_TIMESTAMP
+    WHERE story_review_queue.review_status='pending'
+      AND story_review_queue.story_json != excluded.story_json`)
+    .bind(story.id, digest.batch_id, JSON.stringify(story), origin));
+
+  if (typeof env.DB.batch === "function") {
+    const results = await env.DB.batch(statements);
+    return (results || []).reduce((total, result) => total + (result.meta?.changes ?? 0), 0);
+  }
+
   let inserted = 0;
-  for (const story of digest.stories) {
-    const result = await env.DB.prepare(`INSERT INTO story_review_queue (story_id, batch_id, story_json, review_status, origin, updated_at)
-      VALUES (?, ?, ?, 'pending', ?, CURRENT_TIMESTAMP)
-      ON CONFLICT(story_id) DO UPDATE SET
-        batch_id=excluded.batch_id,
-        story_json=excluded.story_json,
-        origin=excluded.origin,
-        updated_at=CURRENT_TIMESTAMP
-      WHERE story_review_queue.review_status='pending'
-        AND story_review_queue.story_json != excluded.story_json`)
-      .bind(story.id, digest.batch_id, JSON.stringify(story), origin).run();
+  for (const statement of statements) {
+    const result = await statement.run();
     inserted += result.meta?.changes ?? 0;
   }
   return inserted;
+}
+
+async function getLatestQueuedStories(env, requestedLimit = MAX_PENDING_QUEUE_STORIES) {
+  const limit = Math.max(1, Math.min(MAX_PENDING_QUEUE_STORIES, Number(requestedLimit) || MAX_PENDING_QUEUE_STORIES));
+  const result = await env.DB.prepare(`SELECT story_id, batch_id, story_json, review_status, origin, updated_at
+    FROM story_review_queue
+    WHERE review_status IN ('pending', 'publishing', 'published')
+    ORDER BY COALESCE(
+      julianday(CASE WHEN json_valid(story_json) THEN json_extract(story_json, '$.published_at') END),
+      julianday(updated_at)
+    ) DESC, updated_at DESC, story_id DESC
+    LIMIT ?`).bind(limit).all();
+
+  const items = [];
+  for (const row of result.results || []) {
+    try {
+      const story = JSON.parse(row.story_json);
+      if (!story || typeof story !== "object" || !story.id) continue;
+      items.push({
+        story,
+        batch_id: row.batch_id,
+        review_status: row.review_status,
+        origin: row.origin,
+        updated_at: row.updated_at
+      });
+    } catch {
+      await logEvent(env, "latest_queue_invalid_story_json", row.story_id || "unknown");
+    }
+  }
+  return items;
 }
 
 async function discardExcessPendingStories(env) {
