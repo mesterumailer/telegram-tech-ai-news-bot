@@ -814,7 +814,7 @@ test('rapid latest-news button clicks are throttled for the same private chat', 
     assert.equal(first.status, 200);
     assert.equal(second.status, 200);
     assert.equal(calls.filter(x => x.url.endsWith('/sendPhoto')).length, 5);
-    assert.equal(calls.filter(x => x.url.endsWith('/sendMessage') && /آخرین بسته خبری/.test(x.payload.text)).length, 1);
+    assert.equal(calls.filter(x => x.url.endsWith('/sendMessage') && /آخرین خبرهای صف پایدار/.test(x.payload.text)).length, 1);
     const throttledToast = calls.find(x =>
       x.url.endsWith('/answerCallbackQuery') &&
       /همین الان نمایش داده شدند/.test(x.payload.text)
@@ -1350,6 +1350,10 @@ test('admin /latest reads the persistent D1 queue when GitHub is unavailable', a
       TELEGRAM_WEBHOOK_SECRET: 'webhook-secret',
       TELEGRAM_ADMIN_USER_ID: '777',
       TELEGRAM_BOT_TOKEN: 'test-token',
+      GITHUB_OWNER: 'owner',
+      GITHUB_REPO: 'repo',
+      GITHUB_BRANCH: 'main',
+      GITHUB_PATH: 'content/ready-digest.json',
       DB
     });
 
