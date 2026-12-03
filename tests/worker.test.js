@@ -1205,3 +1205,203 @@ test('manual RSS refresh endpoint stores feed candidates without publishing or m
     globalThis.fetch = originalFetch;
   }
 });
+
+
+test('direct API submission persists a digest in D1 without sending to Telegram, even with auto mode enabled', async () => {
+  const queue = new Map();
+  const statements = [];
+  const DB = {
+    prepare(sql) {
+      let values = [];
+      const api = {
+        bind(...args) { values = args; return api; },
+        async run() {
+          statements.push({ sql, values });
+          if (sql.includes('INSERT INTO story_review_queue')) {
+            const [storyId, batchId, storyJson, origin] = values;
+            const prior = queue.get(storyId);
+            if (!prior) {
+              queue.set(storyId, { story_id: storyId, batch_id: batchId, story_json: storyJson, review_status: 'pending', origin });
+              return { meta: { changes: 1 } };
+            }
+            if (prior.review_status === 'pending' && prior.story_json !== storyJson) {
+              queue.set(storyId, { ...prior, batch_id: batchId, story_json: storyJson, origin });
+              return { meta: { changes: 1 } };
+            }
+            return { meta: { changes: 0 } };
+          }
+          return { meta: { changes: 1 } };
+        },
+        async all() {
+          if (sql.includes('LIMIT -1 OFFSET ?')) return { results: [] };
+          return { results: [] };
+        }
+      };
+      return api;
+    }
+  };
+
+  const originalFetch = globalThis.fetch;
+  const externalCalls = [];
+  globalThis.fetch = async url => {
+    externalCalls.push(String(url));
+    return new Response(JSON.stringify({ ok: true }), { status: 200 });
+  };
+  try {
+    const makeRequest = () => new Request('https://worker.example/admin/submit', {
+      method: 'POST',
+      headers: { authorization: 'Bearer test-admin-secret', 'content-type': 'application/json' },
+      body: JSON.stringify(valid)
+    });
+    const env = {
+      ADMIN_SECRET: 'test-admin-secret',
+      PUBLISH_ENABLED: 'true',
+      TELEGRAM_BOT_TOKEN: 'test-token',
+      TELEGRAM_CHANNEL_ID: '@test-channel',
+      DB
+    };
+
+    const first = await worker.fetch(makeRequest(), env);
+    const firstBody = await first.json();
+    assert.equal(first.status, 200);
+    assert.equal(firstBody.status, 'queued_for_scheduled_publish');
+    assert.equal(firstBody.queued_or_updated, 5);
+    assert.equal(firstBody.telegram_channel_sent, false);
+    assert.equal(firstBody.github_required, false);
+    assert.equal(queue.size, 5);
+    assert.equal(externalCalls.length, 0);
+
+    const second = await worker.fetch(makeRequest(), env);
+    const secondBody = await second.json();
+    assert.equal(second.status, 200);
+    assert.equal(secondBody.queued_or_updated, 0);
+    assert.equal(queue.size, 5);
+    assert.equal(externalCalls.length, 0);
+    assert.equal(statements.filter(item => item.sql.includes('INSERT INTO story_review_queue')).length, 10);
+  } finally {
+    globalThis.fetch = originalFetch;
+  }
+});
+
+test('admin /latest reads the persistent D1 queue when GitHub is unavailable', async () => {
+  const story = stories[0];
+  const queueRow = {
+    story_id: story.id,
+    batch_id: 'direct-api-fallback-batch',
+    story_json: JSON.stringify(story),
+    review_status: 'pending',
+    origin: 'direct_api',
+    updated_at: '2026-12-03 00:00:00'
+  };
+  const DB = {
+    prepare(sql) {
+      let values = [];
+      const api = {
+        bind(...args) { values = args; return api; },
+        async first() { return null; },
+        async all() {
+          if (sql.includes('FROM story_review_queue') && sql.includes('ORDER BY COALESCE')) {
+            return { results: [queueRow] };
+          }
+          if (sql.includes('FROM proxy_post_cache')) return { results: [] };
+          return { results: [] };
+        },
+        async run() {
+          if (sql.includes('INSERT INTO telegram_webhook_updates')) return { meta: { changes: 1 } };
+          if (sql.includes('INSERT INTO telegram_latest_view_locks')) return { meta: { changes: 1 } };
+          return { meta: { changes: 1 } };
+        }
+      };
+      return api;
+    },
+    async batch(statements) {
+      return statements.map(() => ({ meta: { changes: 1 } }));
+    }
+  };
+
+  const originalFetch = globalThis.fetch;
+  const telegramCalls = [];
+  const requestedGitHub = [];
+  globalThis.fetch = async (url, options = {}) => {
+    const target = String(url);
+    if (target.startsWith('https://api.github.com/')) {
+      requestedGitHub.push(target);
+      throw new Error('simulated GitHub outage');
+    }
+    if (target === 'https://t.me/s/ProxyMTProto') {
+      return new Response('<html></html>', { status: 200, headers: { 'content-type': 'text/html' } });
+    }
+    if (target.startsWith('https://api.telegram.org/')) {
+      telegramCalls.push({ url: target, payload: JSON.parse(options.body) });
+      return new Response(JSON.stringify({ ok: true }), { status: 200 });
+    }
+    throw new Error(`Unexpected outbound request: ${target}`);
+  };
+
+  try {
+    const response = await worker.fetch(new Request('https://worker.example/telegram/webhook', {
+      method: 'POST',
+      headers: { 'content-type': 'application/json', 'x-telegram-bot-api-secret-token': 'webhook-secret' },
+      body: JSON.stringify({
+        update_id: 98765,
+        message: { text: '/latest', chat: { id: 777, type: 'private' }, from: { id: 777 } }
+      })
+    }), {
+      TELEGRAM_WEBHOOK_SECRET: 'webhook-secret',
+      TELEGRAM_ADMIN_USER_ID: '777',
+      TELEGRAM_BOT_TOKEN: 'test-token',
+      DB
+    });
+
+    assert.equal(response.status, 200);
+    assert.equal(requestedGitHub.length, 1, 'GitHub is attempted as a best-effort refresh');
+    assert.ok(telegramCalls.some(call => call.url.endsWith('/sendMessage') && call.payload.text.includes('direct-api-fallback-batch')));
+    assert.ok(telegramCalls.some(call => call.url.endsWith('/sendPhoto') && call.payload.photo === story.image_url));
+  } finally {
+    globalThis.fetch = originalFetch;
+  }
+});
+
+test('admin queue status endpoint is authenticated and reports durable queue counts', async () => {
+  const story = stories[0];
+  const DB = {
+    prepare(sql) {
+      const api = {
+        bind() { return api; },
+        async all() {
+          if (sql.includes('GROUP BY review_status')) {
+            return { results: [{ review_status: 'pending', count: 3 }, { review_status: 'published', count: 2 }] };
+          }
+          if (sql.includes('FROM story_review_queue')) {
+            return { results: [{
+              story_id: story.id,
+              batch_id: valid.batch_id,
+              story_json: JSON.stringify(story),
+              review_status: 'pending',
+              origin: 'direct_api',
+              updated_at: '2026-12-03 00:00:00'
+            }] };
+          }
+          if (sql.includes('FROM event_logs')) return { results: [{ event: 'digest_received_direct_api', created_at: '2026-12-03 00:00:00' }] };
+          return { results: [] };
+        }
+      };
+      return api;
+    }
+  };
+
+  const unauthorized = await worker.fetch(new Request('https://worker.example/admin/queue-status'), { DB });
+  assert.equal(unauthorized.status, 401);
+
+  const response = await worker.fetch(new Request('https://worker.example/admin/queue-status', {
+    headers: { authorization: 'Bearer test-admin-secret' }
+  }), { ADMIN_SECRET: 'test-admin-secret', DB });
+  const body = await response.json();
+  assert.equal(response.status, 200);
+  assert.equal(body.storage, 'cloudflare_d1');
+  assert.equal(body.github_required_for_queued_stories, false);
+  assert.equal(body.queue.pending, 3);
+  assert.equal(body.queue.published, 2);
+  assert.equal(body.latest_stories[0].id, story.id);
+  assert.equal(body.recent_events[0].event, 'digest_received_direct_api');
+});
